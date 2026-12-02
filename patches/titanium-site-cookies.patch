@@ -1,0 +1,710 @@
+diff --git a/chrome/android/BUILD.gn b/chrome/android/BUILD.gn
+index 8c175ce..030697b 100644
+--- a/chrome/android/BUILD.gn
++++ b/chrome/android/BUILD.gn
+@@ -910,6 +910,7 @@ if (_is_default_toolchain) {
+
+     # From java_sources.gni.
+     sources = chrome_java_sources
++    sources += [ "java/src/org/chromium/chrome/browser/toolbar/SiteCookiesController.java" ]
+
+     # Extension of sources, deps, and srcjar_deps for chrome_java target
+     import("//titanium/chromium_src/chrome/android/chrome_java_ext_sources.gni")
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/tab/TabImpl.java b/chrome/android/java/src/org/chromium/chrome/browser/tab/TabImpl.java
+index 8f9a561..ba1737f 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/tab/TabImpl.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/tab/TabImpl.java
+@@ -3682,9 +3682,30 @@ class TabImpl implements Tab, TabInternal {
+         return mAttachStateChangeListener;
+     }
+
++    public static void exportTitaniumSiteCookies(
++            WebContents contents, GURL page, Callback<String> callback) {
++        TabImplJni.get().exportTitaniumSiteCookies(contents, page, callback);
++    }
++
++    public static void importTitaniumSiteCookies(
++            WebContents contents, GURL page, String data, Callback<String> callback) {
++        TabImplJni.get().importTitaniumSiteCookies(contents, page, data, callback);
++    }
++
+     @NativeMethods
+     @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
+     public interface Natives {
++        void exportTitaniumSiteCookies(
++                @JniType("content::WebContents*") WebContents contents,
++                @JniType("GURL") GURL page,
++                Callback<String> callback);
++
++        void importTitaniumSiteCookies(
++                @JniType("content::WebContents*") WebContents contents,
++                @JniType("GURL") GURL page,
++                @JniType("std::string") String data,
++                Callback<String> callback);
++
+         @JniType("TabAndroid*")
+         @Nullable TabImpl fromWebContents(
+                 @JniType("content::WebContents*") @Nullable WebContents webContents);
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/SiteCookiesController.java b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/SiteCookiesController.java
+new file mode 100644
+index 0000000..df0d770
+--- /dev/null
++++ b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/SiteCookiesController.java
+@@ -0,0 +1,211 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++package org.chromium.chrome.browser.toolbar;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ContentResolver;
++import android.content.Intent;
++import android.net.Uri;
++import android.provider.DocumentsContract;
++import android.widget.Toast;
++
++import org.chromium.base.task.PostTask;
++import org.chromium.base.task.TaskTraits;
++import org.chromium.build.annotations.NullMarked;
++import org.chromium.build.annotations.Nullable;
++import org.chromium.chrome.browser.tab.Tab;
++import org.chromium.chrome.browser.tab.TabImpl;
++import org.chromium.content_public.browser.WebContents;
++import org.chromium.ui.base.WindowAndroid;
++import org.chromium.url.GURL;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.function.Supplier;
++
++@NullMarked
++final class SiteCookiesController {
++    private static final int MAX_FILE_BYTES = 1024 * 1024;
++    private static final String EXPORT_NAME = "cookies.txt";
++    private static final String APP_DOWNLOADS =
++            "content://com.android.externalstorage.documents/document/primary%3ADownload";
++    private static final String FILE_ERROR = "Não foi possível processar o arquivo de cookies.";
++
++    private enum Action {
++        EXPORT_NEW,
++        EXPORT_REPLACE,
++        IMPORT
++    }
++
++    private final WindowAndroid mWindow;
++    private final Supplier<@Nullable Tab> mActiveTab;
++    private final Tab mTab;
++    private final GURL mPage;
++
++    private SiteCookiesController(WindowAndroid window, Supplier<@Nullable Tab> activeTab, Tab tab) {
++        mWindow = window;
++        mActiveTab = activeTab;
++        mTab = tab;
++        mPage = tab.getUrl();
++    }
++
++    static void show(WindowAndroid window, Supplier<@Nullable Tab> activeTab) {
++        Activity activity = window.getActivity().get();
++        if (activity == null) return;
++        Tab tab = activeTab.get();
++        if (tab == null
++                || tab.isIncognito()
++                || tab.getWebContents() == null
++                || (!"https".equals(tab.getUrl().getScheme())
++                        && !"http".equals(tab.getUrl().getScheme()))) {
++            Toast.makeText(activity, "Abra um site em uma aba normal.", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        SiteCookiesController controller = new SiteCookiesController(window, activeTab, tab);
++        new AlertDialog.Builder(activity)
++                .setTitle("Cookies de " + controller.mPage.getHost())
++                .setItems(
++                        new String[] {
++                            "Exportar novo cookies.txt",
++                            "Atualizar arquivo cookies.txt existente",
++                            "Importar e substituir cookies do site"
++                        },
++                        (dialog, which) -> controller.select(Action.values()[which]))
++                .show();
++    }
++
++    private void select(Action action) {
++        WebContents contents = activeContents();
++        if (contents == null) return;
++        if (action == Action.IMPORT) {
++            openDocument(action, null);
++            return;
++        }
++        TabImpl.exportTitaniumSiteCookies(
++                contents,
++                mPage,
++                data -> {
++                    if (data.isEmpty()) {
++                        notifyUser("Nenhum cookie disponível para exportar.");
++                        return;
++                    }
++                    if (activeContents() != null) openDocument(action, data);
++                });
++    }
++
++    private void openDocument(Action action, @Nullable String data) {
++        boolean creating = action == Action.EXPORT_NEW;
++        Intent intent =
++                new Intent(creating ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
++        intent.setType("text/plain");
++        intent.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
++        intent.addCategory(Intent.CATEGORY_OPENABLE);
++        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(APP_DOWNLOADS));
++        if (creating) intent.putExtra(Intent.EXTRA_TITLE, EXPORT_NAME);
++        if (!mWindow.showIntent(
++                intent,
++                (result, reply) -> {
++                    if (result != Activity.RESULT_OK || reply == null) return;
++                    Uri uri = reply.getData();
++                    Activity activity = mWindow.getActivity().get();
++                    if (uri == null || activity == null || activeContents() == null) return;
++                    ContentResolver resolver = activity.getContentResolver();
++                    if (action == Action.IMPORT) {
++                        applyImport(resolver, uri);
++                    } else if (data != null && action == Action.EXPORT_REPLACE) {
++                        new AlertDialog.Builder(activity)
++                                .setMessage("Substituir o conteúdo do arquivo selecionado?")
++                                .setNegativeButton(android.R.string.cancel, null)
++                                .setPositiveButton(
++                                        "Substituir", (dialog, which) -> write(resolver, uri, data))
++                                .show();
++                    } else if (data != null) {
++                        write(resolver, uri, data);
++                    }
++                },
++                null)) {
++            notifyUser(FILE_ERROR);
++        }
++    }
++
++    private void applyImport(ContentResolver resolver, Uri uri) {
++        Activity activity = mWindow.getActivity().get();
++        if (activity == null) return;
++        new AlertDialog.Builder(activity)
++                .setMessage("Substituir os cookies correspondentes de " + mPage.getHost() + "?")
++                .setNegativeButton(android.R.string.cancel, null)
++                .setPositiveButton(
++                        "Importar",
++                        (dialog, which) ->
++                                PostTask.postTask(
++                                        TaskTraits.USER_VISIBLE_MAY_BLOCK,
++                                        () -> read(resolver, uri)))
++                .show();
++    }
++
++    private void read(ContentResolver resolver, Uri uri) {
++        try (InputStream input = resolver.openInputStream(uri)) {
++            if (input == null) throw new IOException();
++            ByteArrayOutputStream output = new ByteArrayOutputStream();
++            byte[] buffer = new byte[8192];
++            for (int length; (length = input.read(buffer)) != -1; ) {
++                if (output.size() + length > MAX_FILE_BYTES) throw new IOException();
++                output.write(buffer, 0, length);
++            }
++            byte[] file = output.toByteArray();
++            String data = new String(file, StandardCharsets.UTF_8);
++            if (!Arrays.equals(file, data.getBytes(StandardCharsets.UTF_8))) {
++                throw new IOException();
++            }
++            PostTask.postTask(
++                    TaskTraits.UI_DEFAULT,
++                    () -> {
++                        WebContents contents = activeContents();
++                        if (contents == null) return;
++                        TabImpl.importTitaniumSiteCookies(
++                                contents,
++                                mPage,
++                                data,
++                                this::notifyUser);
++                    });
++        } catch (IOException | RuntimeException ignored) {
++            PostTask.postTask(TaskTraits.UI_DEFAULT, () -> notifyUser(FILE_ERROR));
++        }
++    }
++
++    private void write(ContentResolver resolver, Uri uri, String data) {
++        if (activeContents() == null) return;
++        byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
++        PostTask.postTask(
++                TaskTraits.USER_VISIBLE_MAY_BLOCK,
++                () -> {
++                    try (OutputStream output = resolver.openOutputStream(uri, "rwt")) {
++                        if (output == null) throw new IOException();
++                        output.write(bytes);
++                    } catch (IOException | RuntimeException ignored) {
++                        PostTask.postTask(TaskTraits.UI_DEFAULT, () -> notifyUser(FILE_ERROR));
++                        return;
++                    }
++                    PostTask.postTask(TaskTraits.UI_DEFAULT, () -> notifyUser("Cookies exportados."));
++                });
++    }
++
++    private @Nullable WebContents activeContents() {
++        if (mActiveTab.get() != mTab) return null;
++        GURL now = mTab.getUrl();
++        if (!mPage.getOrigin().equals(now.getOrigin())) return null;
++        return mTab.getWebContents();
++    }
++
++    private void notifyUser(String message) {
++        Activity activity = mWindow.getActivity().get();
++        if (activity != null) Toast.makeText(activity, message, Toast.LENGTH_SHORT).show();
++    }
++}
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+index 91b7340..e3a6e1e 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManager.java
+@@ -1002,6 +1002,12 @@ public class ToolbarManager
+         mCustomTabThemeColorProvider = new SettableThemeColorProvider(/* context= */ mActivity);
+
+         mActivityTabProvider = tabProvider;
++
++        View siteCookiesButton = mToolbarLayout.findViewById(R.id.titanium_site_cookies);
++        if (siteCookiesButton != null) {
++            siteCookiesButton.setOnClickListener(
++                    view -> SiteCookiesController.show(mWindowAndroid, mActivityTabProvider::get));
++        }
+         mActivityResultTracker = activityResultTracker;
+         mSnackbarManager = snackbarManager;
+
+diff --git a/chrome/browser/android/BUILD.gn b/chrome/browser/android/BUILD.gn
+index 12131f4..e864a50 100644
+--- a/chrome/browser/android/BUILD.gn
++++ b/chrome/browser/android/BUILD.gn
+@@ -1096,6 +1096,8 @@ if (is_android) {
+       "//components/pdf/common:constants",
+       "//components/safe_browsing/content/browser",
+       "//components/ukm",
++      "//net",
++      "//services/network/public/mojom",
+       "//ui/snapshot",
+     ]
+
+diff --git a/chrome/browser/android/tab_android.cc b/chrome/browser/android/tab_android.cc
+index 69793da..9b74b4a 100644
+--- a/chrome/browser/android/tab_android.cc
++++ b/chrome/browser/android/tab_android.cc
+@@ -6,8 +6,13 @@
+
+ #include <stddef.h>
+
++#include <algorithm>
+ #include <cstdint>
++#include <map>
++#include <optional>
+ #include <string>
++#include <string_view>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+
+@@ -15,12 +20,19 @@
+ #include "base/android/jni_android.h"
+ #include "base/android/jni_string.h"
+ #include "base/android/token_android.h"
++#include "base/barrier_callback.h"
+ #include "base/check_is_test.h"
++#include "base/functional/bind.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/notimplemented.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/time/time.h"
+ #include "base/token.h"
+ #include "base/trace_event/trace_event.h"
+ #include "cc/slim/layer.h"
+@@ -72,6 +84,7 @@
+ #include "components/tabs/public/tab_collection.h"
+ #include "components/tabs/public/tab_group_tab_collection.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/navigation_controller.h"
+@@ -80,15 +93,21 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "content/public/browser/web_contents_user_data.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_access_result.h"
++#include "net/cookies/cookie_options.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "ui/android/view_android.h"
+ #include "ui/base/window_open_disposition.h"
+ #include "url/android/gurl_android.h"
+ #include "url/gurl.h"
++#include "url/origin.h"
+
+ // Must come after all headers that specialize FromJniType() / ToJniType().
+ #include "chrome/android/chrome_jni_headers/TabImpl_jni.h"
+@@ -1127,4 +1146,196 @@ static void JNI_TabImpl_Init(JNIEnv* env,
+   new TabAndroid(env, obj, profile, id);
+ }
+
++namespace {
++
++network::mojom::CookieManager* SiteCookiesManager(content::WebContents* contents,
++                                                 const GURL& page) {
++  if (!contents || contents->IsBeingDestroyed() ||
++      contents->GetBrowserContext()->IsOffTheRecord() ||
++      !page.SchemeIsHTTPOrHTTPS() ||
++      url::Origin::Create(contents->GetLastCommittedURL()) !=
++          url::Origin::Create(page)) {
++    return nullptr;
++  }
++  auto* frame = contents->GetPrimaryMainFrame();
++  if (!frame) {
++    return nullptr;
++  }
++  return frame->GetProcess()
++      ->GetStoragePartition()
++      ->GetCookieManagerForBrowserProcess();
++}
++
++bool IsNetscapeField(std::string_view field) {
++  return field.find_first_of("\t\r\n") == std::string_view::npos &&
++         base::IsStringUTF8(field);
++}
++
++std::string FormatSiteCookies(const GURL& page,
++                              const net::CookieList& cookies) {
++  std::string result;
++  for (const auto& cookie : cookies) {
++    if (cookie.IsPartitioned() || !cookie.IsDomainMatch(page.host_piece()) ||
++        (cookie.SecureAttribute() && !page.SchemeIsCryptographic()) ||
++        !IsNetscapeField(cookie.Name()) || !IsNetscapeField(cookie.Value()) ||
++        !IsNetscapeField(cookie.Path())) {
++      continue;
++    }
++    if (result.empty()) {
++      result = "# Netscape HTTP Cookie File\n";
++    }
++    const int64_t expiration =
++        cookie.IsPersistent()
++            ? (cookie.ExpiryDate() - base::Time::UnixEpoch()).InSeconds()
++            : 0;
++    base::StrAppend(
++        &result,
++        {cookie.IsHttpOnly() ? "#HttpOnly_" : "", cookie.Domain(), "\t",
++         cookie.IsDomainCookie() ? "TRUE" : "FALSE", "\t", cookie.Path(), "\t",
++         cookie.SecureAttribute() ? "TRUE" : "FALSE", "\t",
++         base::NumberToString(expiration),
++         "\t", cookie.Name(), "\t", cookie.Value(), "\n"});
++  }
++  return result;
++}
++
++std::unique_ptr<net::CanonicalCookie> ParseSiteCookie(
++    const GURL& page,
++    std::string_view line,
++    base::Time now) {
++  const bool http_only = line.starts_with("#HttpOnly_");
++  if (http_only) {
++    line.remove_prefix(std::string_view("#HttpOnly_").size());
++  }
++  const auto fields = base::SplitStringPiece(
++      line, "\t", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (fields.size() != 7u || fields[0].empty() || !fields[2].starts_with('/') ||
++      (fields[1] != "TRUE" && fields[1] != "FALSE") ||
++      (fields[3] != "TRUE" && fields[3] != "FALSE")) {
++    return nullptr;
++  }
++
++  const bool domain_cookie = fields[1] == "TRUE";
++  std::string_view host = fields[0];
++  if (host.starts_with('.')) {
++    if (!domain_cookie) {
++      return nullptr;
++    }
++    host.remove_prefix(1);
++  }
++  const std::string host_lower = base::ToLowerASCII(host);
++  if (host_lower.empty() ||
++      (domain_cookie ? !page.DomainIs(host_lower)
++                     : page.host_piece() != host_lower)) {
++    return nullptr;
++  }
++
++  const bool secure = fields[3] == "TRUE";
++  if (secure && !page.SchemeIsCryptographic()) {
++    return nullptr;
++  }
++
++  int64_t seconds = 0;
++  if (!base::StringToInt64(fields[4], &seconds) || seconds < 0 ||
++      seconds > 253402300799LL) {
++    return nullptr;
++  }
++  const base::Time expires =
++      seconds ? base::Time::UnixEpoch() + base::Seconds(seconds) : base::Time();
++  if (!expires.is_null() && expires <= now) {
++    return nullptr;
++  }
++
++  const std::string domain = domain_cookie ? "." + host_lower : "";
++  return net::CanonicalCookie::CreateSanitizedCookie(
++      page, std::string(fields[5]), std::string(fields[6]), domain,
++      std::string(fields[2]), now,
++      expires, now, secure, http_only, net::CookieSameSite::UNSPECIFIED,
++      net::COOKIE_PRIORITY_DEFAULT, std::nullopt, nullptr);
++}
++
++}  // namespace
++
++static void JNI_TabImpl_ExportTitaniumSiteCookies(
++    content::WebContents* contents,
++    const GURL& page,
++    const JavaRef<jobject>& callback) {
++  auto* manager = SiteCookiesManager(contents, page);
++  if (!manager) {
++    base::android::RunStringCallbackAndroid(callback, "");
++    return;
++  }
++  manager->GetAllCookies(base::BindOnce(
++      [](GURL page, base::android::ScopedJavaGlobalRef<jobject> callback,
++         const net::CookieList& cookies) {
++        base::android::RunStringCallbackAndroid(callback,
++                                               FormatSiteCookies(page, cookies));
++      },
++      page, base::android::ScopedJavaGlobalRef<jobject>(callback)));
++}
++
++static void JNI_TabImpl_ImportTitaniumSiteCookies(
++    content::WebContents* contents,
++    const GURL& page,
++    const std::string& data,
++    const JavaRef<jobject>& callback) {
++  auto* manager = SiteCookiesManager(contents, page);
++  if (!manager || data.size() > 1024 * 1024) {
++    base::android::RunStringCallbackAndroid(callback,
++                                           "Não foi possível importar o arquivo.");
++    return;
++  }
++
++  const base::Time now = base::Time::Now();
++  std::map<std::tuple<std::string, std::string, std::string>, net::CanonicalCookie>
++      selected;
++  for (std::string_view line : base::SplitStringPiece(
++           data, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    if (line.ends_with('\r')) {
++      line.remove_suffix(1);
++    }
++    if (line.starts_with("\xef\xbb\xbf")) {
++      line.remove_prefix(3);
++    }
++    if (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
++      continue;
++    }
++    auto cookie = ParseSiteCookie(page, line, now);
++    if (cookie) {
++      selected.insert_or_assign(
++          std::make_tuple(cookie->Domain(), cookie->Path(), cookie->Name()),
++          std::move(*cookie));
++    }
++  }
++  if (selected.empty()) {
++    base::android::RunStringCallbackAndroid(
++        callback, "O arquivo não contém cookies válidos para este site.");
++    return;
++  }
++
++  auto finished = base::BarrierCallback<bool>(
++      selected.size(),
++      base::BindOnce(
++          [](base::android::ScopedJavaGlobalRef<jobject> callback,
++             std::vector<bool> results) {
++            const auto count = std::count(results.begin(), results.end(), true);
++            const std::string message =
++                "Cookies aplicados: " + base::NumberToString(count) + " de " +
++                base::NumberToString(results.size()) +
++                ". Recarregue a página.";
++            base::android::RunStringCallbackAndroid(callback, message);
++          },
++          base::android::ScopedJavaGlobalRef<jobject>(callback)));
++  for (const auto& item : selected) {
++    manager->SetCanonicalCookie(
++        item.second, page, net::CookieOptions::MakeAllInclusive(),
++        base::BindOnce(
++            [](base::RepeatingCallback<void(bool)> finished,
++               const net::CookieAccessResult& result) {
++              finished.Run(result.status.IsInclude());
++            },
++            finished));
++  }
++}
++
+ DEFINE_JNI(TabImpl)
+diff --git a/chrome/browser/ui/android/toolbar/BUILD.gn b/chrome/browser/ui/android/toolbar/BUILD.gn
+index 2446998..4c8b164 100644
+--- a/chrome/browser/ui/android/toolbar/BUILD.gn
++++ b/chrome/browser/ui/android/toolbar/BUILD.gn
+@@ -411,6 +411,7 @@ android_resources("java_resources") {
+     "java/res/drawable/home_surface_search_box_background.xml",
+     "java/res/drawable/ic_close_all_tabs.xml",
+     "java/res/drawable/ic_download_in_progress.xml",
++    "java/res/drawable/ic_titanium_site_cookies.xml",
+     "java/res/drawable/ic_widgets.xml",
+     "java/res/drawable/modern_toolbar_text_box_background_with_primary_color_square.xml",
+     "java/res/drawable/optional_button_background.xml",
+@@ -450,6 +451,7 @@ android_resources("java_resources") {
+     "java/res/layout/sheet_tab_toolbar.xml",
+     "java/res/layout/signin_button_view.xml",
+     "java/res/layout/toolbar_phone.xml",
++    "java/res/values/titanium_site_cookies_strings.xml",
+     "java/res/layout/toolbar_progress_bar.xml",
+     "java/res/layout/toolbar_tablet.xml",
+     "java/res/values-night/drawables.xml",
+diff --git a/chrome/browser/ui/android/toolbar/java/res/drawable/ic_titanium_site_cookies.xml b/chrome/browser/ui/android/toolbar/java/res/drawable/ic_titanium_site_cookies.xml
+new file mode 100644
+index 0000000..887d457
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/res/drawable/ic_titanium_site_cookies.xml
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++Copyright 2026 The Chromium Authors
++Use of this source code is governed by a BSD-style license that can be
++found in the LICENSE file.
++-->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#00000000"
++        android:strokeColor="#FF000000"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round"
++        android:pathData="M20.9,13.2A9,9 0,1 1,11.2 3.1A4.4,4.4 0,0 0,16.6 8.5A4.4,4.4 0,0 0,20.9 13.2Z" />
++    <path
++        android:fillColor="#FF000000"
++        android:pathData="M8,8.8a1.2,1.2 0,1 0,0 2.4a1.2,1.2 0,1 0,0 -2.4M11.5,13a1.15,1.15 0,1 0,0 2.3a1.15,1.15 0,1 0,0 -2.3M7.8,15.4a0.9,0.9 0,1 0,0 1.8a0.9,0.9 0,1 0,0 -1.8M15.8,15.6a0.9,0.9 0,1 0,0 1.8a0.9,0.9 0,1 0,0 -1.8" />
++</vector>
+diff --git a/chrome/browser/ui/android/toolbar/java/res/layout/toolbar_phone.xml b/chrome/browser/ui/android/toolbar/java/res/layout/toolbar_phone.xml
+index 5b572f2..9da5ca7 100644
+--- a/chrome/browser/ui/android/toolbar/java/res/layout/toolbar_phone.xml
++++ b/chrome/browser/ui/android/toolbar/java/res/layout/toolbar_phone.xml
+@@ -66,6 +66,15 @@ found in the LICENSE file.
+             android:visibility="gone"
+             android:layout_width="52dp"
+             style="@style/ToolbarHoverableButton"/>
++        <org.chromium.ui.widget.ChromeImageButton
++            android:id="@+id/titanium_site_cookies"
++            style="@style/ToolbarHoverableButton"
++            android:src="@drawable/ic_titanium_site_cookies"
++            android:contentDescription="@string/titanium_site_cookies_title"
++            android:tooltipText="@string/titanium_site_cookies_title"
++            android:focusable="true"
++            app:tint="@color/default_icon_color_tint_list" />
++
+         <ViewStub
+             android:id="@+id/extensions_toolbar_container_stub"
+             android:inflatedId="@+id/extensions_toolbar_container"
+diff --git a/chrome/browser/ui/android/toolbar/java/res/values/titanium_site_cookies_strings.xml b/chrome/browser/ui/android/toolbar/java/res/values/titanium_site_cookies_strings.xml
+new file mode 100644
+index 0000000..4465429
+--- /dev/null
++++ b/chrome/browser/ui/android/toolbar/java/res/values/titanium_site_cookies_strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="titanium_site_cookies_title">Cookies do site</string>
++</resources>
+diff --git a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+index 74b891b..2af396d 100644
+--- a/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
++++ b/chrome/browser/ui/android/toolbar/java/src/org/chromium/chrome/browser/toolbar/top/ToolbarPhone.java
+@@ -86,6 +86,7 @@ import org.chromium.chrome.browser.toolbar.ToolbarDataProvider;
+ import org.chromium.chrome.browser.toolbar.ToolbarProgressBar;
+ import org.chromium.chrome.browser.toolbar.ToolbarTabController;
+ import org.chromium.chrome.browser.toolbar.ToolbarVariationUtils;
++import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant;
+ import org.chromium.chrome.browser.toolbar.back_button.BackButtonCoordinator;
+ import org.chromium.chrome.browser.toolbar.download_button.DownloadButtonCoordinator;
+ import org.chromium.chrome.browser.toolbar.forward_button.ForwardButtonCoordinator;
+@@ -117,6 +118,7 @@ import org.chromium.ui.base.WindowAndroid;
+ import org.chromium.ui.interpolators.Interpolators;
+ import org.chromium.ui.util.ColorUtils;
+ import org.chromium.ui.util.KeyboardNavigationListener;
++import org.chromium.ui.widget.ChromeImageButton;
+
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+@@ -163,6 +165,7 @@ public class ToolbarPhone extends ToolbarLayout
+     private MonotonicObservableSupplier<Tracker> mTrackerSupplier;
+
+     private ViewGroup mToolbarButtonsContainer;
++    private ChromeImageButton mSiteCookiesButton;
+     private @MonotonicNonNull OptionalButtonCoordinator mOptionalButtonCoordinator;
+     // Non-null after inflation occurs.
+     private ImageView mHomeButton;
+@@ -382,6 +385,7 @@ public class ToolbarPhone extends ToolbarLayout
+             super.onFinishInflate();
+
+             mToolbarButtonsContainer = findViewById(R.id.toolbar_buttons);
++            mSiteCookiesButton = findViewById(R.id.titanium_site_cookies);
+             mHomeButton = findViewById(R.id.home_button);
+             mToolbarBackButton = findViewById(R.id.back_button);
+
+@@ -1687,6 +1691,13 @@ public class ToolbarPhone extends ToolbarLayout
+         // Translate to draw end toolbar buttons.
+         ViewUtils.translateCanvasToView(this, mToolbarButtonsContainer, canvas);
+
++        if (mSiteCookiesButton.getVisibility() == View.VISIBLE) {
++            canvas.save();
++            ViewUtils.translateCanvasToView(mToolbarButtonsContainer, mSiteCookiesButton, canvas);
++            mSiteCookiesButton.draw(canvas);
++            canvas.restore();
++        }
++
+         // Draw the optional button if visible. We check for both visibility and width because in
+         // some cases (e.g. the first frame of the showing animation) the view may be visible with a
+         // width of zero. Calling draw in this state results in drawing the inner ImageButton when
+@@ -2153,6 +2164,9 @@ public class ToolbarPhone extends ToolbarLayout
+             @Nullable ColorStateList tint,
+             @Nullable ColorStateList activityFocusTint,
+             @BrandedColorScheme int brandedColorScheme) {
++        if (mSiteCookiesButton != null && tint != null) {
++            ImageViewCompat.setImageTintList(mSiteCookiesButton, tint);
++        }
+         if (mOptionalButtonCoordinator != null) {
+             mOptionalButtonCoordinator.setBrandedColorScheme(brandedColorScheme);
+         }
+@@ -3561,6 +3575,12 @@ public class ToolbarPhone extends ToolbarLayout
+     protected void updateOptionalButton(@Nullable ButtonData buttonData) {
+         mButtonData = buttonData;
+
++        if (buttonData != null
++                && buttonData.getButtonSpec().getButtonVariant()
++                        == AdaptiveToolbarButtonVariant.NEW_TAB) {
++            buttonData = null;
++        }
++
+         // Update location bar.
+         if (mLocationBar != null) {
+             if (shouldShowOptionalButtonInLocationBar()) {
